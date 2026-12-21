@@ -51,7 +51,7 @@ const HINTS: [string[], string, string][] = [
   [["+", "−"], "context", "More / less context around changes"],
   [["/"], "filter", "Edit the suffix filter"],
   [["x"], "hidden", "Show hidden files"],
-  [["u"], "unchanged", "Show / hide unchanged files in the folders with changes"],
+  [["u"], "unchanged", "Show / hide unchanged files in the open file's folder (folder menu for more)"],
   [["m"], "menu", "Folder menu for the selected file's folder (or right-click a folder)"],
   [["r"], "refresh", "Check for new commits now"],
   [["⌘F"], "find", "Find in file (Enter / ⇧Enter: next / previous)"],
@@ -224,10 +224,19 @@ function Review(props: { s: Session }) {
     const r = reach();
     return Object.keys(r).length ? nearby().filter((u) => reachOf(dirOf(u.path)) !== "off") : [];
   });
-  const toggleAllUnchanged = () => {
-    const showing = shownUnchanged().length > 0;
-    setReachMap(showing ? {} : { "": "deep" });
-    if (!showing && unchanged() && !nearby().length) say("No unchanged files in the folders with changes");
+  // `u`: unchanged files directly in the open file's folder; subfolders keep their own settings.
+  const toggleUnchangedHere = () => {
+    const sel = selected();
+    if (!sel) return;
+    const dir = dirOf(sel);
+    const showing = reachOf(dir) !== "off";
+    const next = { ...reach() };
+    const m: Reach = showing ? "off" : "here";
+    if (m === inherited(dir)) delete next[dir];
+    else next[dir] = m;
+    setReachMap(next);
+    if (!showing && unchanged() && !nearby().some((f) => dirOf(f.path) === dir))
+      say(`No unchanged files in ${dir ? dir.slice(0, -1) : "the top level"}`);
   };
   // Changed files and the unchanged ones shown, in tree order.
   const listed = createMemo(() =>
@@ -249,7 +258,10 @@ function Review(props: { s: Session }) {
   const rowCache = new Map<string, TreeRow<ChangedFile>>();
   const rows = createMemo(() => {
     const c = collapsed();
-    return buildTree(listed(), (f) => f.path)
+    // A root row (the repo name) always heads the list, so the top level has a row of its own.
+    const root: TreeRow<ChangedFile> = { kind: "dir", path: "", name: s.repo_name, depth: 0, files: [] };
+    const tree = buildTree(listed(), (f) => f.path).map((r) => ({ ...r, depth: r.depth + 1 }));
+    return [root, ...tree]
       .filter((r) => ![...c].some((d) => r.path !== d && r.path.startsWith(d)))
       .map((r) => {
         const k = `${r.kind}:${r.path}:${r.depth}:${r.name}`;
@@ -280,7 +292,7 @@ function Review(props: { s: Session }) {
     if (!sel) return;
     const dir = dirOf(sel);
     if (!filesOpen()) setFilesOpen(true);
-    const row = () => (dir ? document.querySelector<HTMLElement>(`[data-dir="${CSS.escape(dir)}"]`) : null);
+    const row = () => document.querySelector<HTMLElement>(`[data-dir="${CSS.escape(dir)}"]`);
     requestAnimationFrame(() => {
       row()?.scrollIntoView({ block: "nearest" });
       // After the scroll has happened, or it would close the menu again.
@@ -299,6 +311,7 @@ function Review(props: { s: Session }) {
     const here = nearby().filter((f) => dirOf(f.path) === dir).length;
     const deep = nearby().filter((f) => f.path.startsWith(dir)).length;
     const m = reachOf(dir);
+    const hasChangedSub = [...changedDirs()].some((d) => d !== dir && d.startsWith(dir));
     const allViewed = under.length > 0 && under.every(isViewed);
     const viewedN = under.filter(isViewed).length;
     const n = (k: number) => (loaded ? String(k) : "…");
@@ -313,22 +326,27 @@ function Review(props: { s: Session }) {
       { kind: "item", label: "None", checked: m === "off", run: () => setReach(dir, "off") },
       {
         kind: "item",
-        label: top ? "At the top level" : "In this folder",
+        label: "In folder",
         hint: n(here),
         checked: m === "here",
         disabled: loaded && here === 0 && m !== "here",
-        title: "Unchanged files directly in this folder",
+        title: "Unchanged files directly in this folder (u toggles this for the open file's folder)",
         run: () => setReach(dir, "here"),
       },
-      {
-        kind: "item",
-        label: top ? "In every folder with changes" : "Here and in subfolders with changes",
-        hint: n(deep),
-        checked: m === "deep",
-        disabled: loaded && deep === 0 && m !== "deep",
-        title: "Recursive, but only into folders that hold a change (u toggles this for the whole tree)",
-        run: () => setReach(dir, "deep"),
-      },
+      // Only offered when a subfolder holds a visible change (kept while checked, e.g. inherited).
+      ...(hasChangedSub || m === "deep"
+        ? ([
+            {
+              kind: "item",
+              label: "In folder and changed subfolders",
+              hint: n(deep),
+              checked: m === "deep",
+              disabled: loaded && deep === 0 && m !== "deep",
+              title: "Recursive, but only into folders that hold a change",
+              run: () => setReach(dir, "deep"),
+            },
+          ] as MenuEntry[])
+        : []),
       { kind: "sep" },
       {
         kind: "item",
@@ -342,7 +360,7 @@ function Review(props: { s: Session }) {
             kind: "item",
             label: collapsed().size ? "Expand all folders" : "Collapse all folders",
             run: () =>
-              setCollapsed(collapsed().size ? new Set<string>() : new Set(rows().filter((r) => r.kind === "dir" && r.depth === 0).map((r) => r.path))),
+              setCollapsed(collapsed().size ? new Set<string>() : new Set(rows().filter((r) => r.kind === "dir" && r.depth === 1).map((r) => r.path))),
           }
         : { kind: "item", label: collapsed().has(dir) ? "Expand folder" : "Collapse folder", run: () => toggleDir(dir) },
       ...(top ? [] : ([{ kind: "sep" }, { kind: "item", label: "Copy path", run: () => copyPath(dir.slice(0, -1)) }] as MenuEntry[])),
@@ -694,7 +712,7 @@ function Review(props: { s: Session }) {
       case "[": setFilesOpen((v) => !v); break;
       case "c": setHideComments((v) => !v); break;
       case "x": setShowExcluded((v) => !v); break;
-      case "u": toggleAllUnchanged(); break;
+      case "u": toggleUnchangedHere(); break;
       case "m": case "ContextMenu": openMenuForSelected(); break;
       case "=": case "+": setCtx((c) => c + 1); break;
       case "-": setCtx((c) => Math.max(0, c - 1)); break;
@@ -842,11 +860,11 @@ function Review(props: { s: Session }) {
                     <li
                       class="dir"
                       data-dir={r.path}
-                      classList={{ viewed: under().every(isViewed), "menu-target": menu()?.dir === r.path }}
+                      classList={{ root: r.path === "", viewed: under().every(isViewed), "menu-target": menu()?.dir === r.path }}
                       style={indent}
                       onClick={() => toggleDir(r.path)}
                       onContextMenu={(e) => onFolderMenu(e, r.path)}
-                      title={`${r.path} · right-click for options`}
+                      title={`${r.path || r.name} · right-click for options`}
                     >
                       <span class="chev">{collapsed().has(r.path) ? "▸" : "▾"}</span>
                       <span class="name">{r.name}</span>
