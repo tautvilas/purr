@@ -8,6 +8,11 @@ export type TreeRow<F> =
 
 type Dir<F> = { dirs: Map<string, Dir<F>>; files: { name: string; file: F }[] };
 
+/** The folder holding a path, with a trailing slash ("src/app/"), or "" at the top level. */
+export const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/") + 1);
+/** The folder above a folder ("src/app/" → "src/", "src/" → ""). */
+export const parentDir = (dir: string) => dirOf(dir.slice(0, -1));
+
 /** Compare paths in tree order: at each level a folder sorts before a file. */
 export function treeOrder(a: string, b: string): number {
   const x = a.split("/"), y = b.split("/");

@@ -7,7 +7,9 @@ export async function install() {
   const data = await res.json();
   mockIPC((cmd, args: any) => {
     if (cmd === "get_session") return data.session;
-    if (cmd === "get_file_diff") return data.diffs.find((d: any) => d.path === args.path);
+    if (cmd === "get_file_diff")
+      return data.diffs.find((d: any) => d.path === args.path) ?? Promise.reject(`${args.path} is not in mock.json`);
+    if (cmd === "get_unchanged") return data.unchanged ?? [];
     if (cmd === "refresh") return null;
     if (cmd === "open_in_editor") return `(mock) would open ${args.path}:${args.line}`;
     if (cmd === "explain")
