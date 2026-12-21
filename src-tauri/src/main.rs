@@ -9,9 +9,9 @@ mod editor;
 mod explain;
 mod git;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::Context;
 use clap::Parser;
@@ -118,6 +118,8 @@ struct App {
 struct Review {
     session: Session,
     diffs: HashMap<String, FileDiff>,
+    /// Unchanged files next to the changes (see `unchanged_near`), listed on first request.
+    unchanged: OnceLock<Result<Vec<ChangedFile>, String>>,
 }
 
 type AppState = Arc<App>;
@@ -146,18 +148,37 @@ impl App {
             files,
             ..cur.session.clone()
         };
-        *self.review.write().unwrap() = Arc::new(Review { session: session.clone(), diffs });
+        *self.review.write().unwrap() = Arc::new(Review::new(session.clone(), diffs));
         Ok(Some(session))
     }
 }
 
 impl Review {
+    fn new(session: Session, diffs: HashMap<String, FileDiff>) -> Self {
+        Self { session, diffs, unchanged: OnceLock::new() }
+    }
+
     fn file(&self, path: &str) -> anyhow::Result<&ChangedFile> {
         self.session
             .files
             .iter()
             .find(|f| f.path == path)
             .with_context(|| format!("{path} is not part of this diff"))
+    }
+
+    /// Unchanged files of the reviewed tree in folders that hold a change.
+    fn unchanged(&self, git: &Git) -> anyhow::Result<&[ChangedFile]> {
+        let list = self.unchanged.get_or_init(|| {
+            git.tree_files(&self.session.feature_sha)
+                .map(|tree| unchanged_near(&self.session.files, tree))
+                .map_err(|e| format!("{e:#}"))
+        });
+        list.as_deref().map_err(|e| anyhow::anyhow!("cannot list unchanged files: {e}"))
+    }
+
+    /// A changed file, or an unchanged one the UI may list next to it.
+    fn any_file(&self, git: &Git, path: &str) -> anyhow::Result<&ChangedFile> {
+        self.file(path).or_else(|e| self.unchanged(git)?.iter().find(|f| f.path == path).ok_or(e))
     }
 
     fn diff(&self, path: &str) -> anyhow::Result<&FileDiff> {
@@ -181,10 +202,30 @@ async fn refresh(state: State<'_, AppState>) -> Result<Option<Session>, String> 
         .map_err(|e| format!("{e:#}"))
 }
 
+/// The diff of a changed file, or the content of an unchanged one (every line context).
 #[tauri::command]
 async fn get_file_diff(state: State<'_, AppState>, path: String) -> Result<FileDiff, String> {
     let app = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || app.review().diff(&path).cloned())
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<FileDiff> {
+        let review = app.review();
+        if let Some(d) = review.diffs.get(&path) {
+            return Ok(d.clone());
+        }
+        let f = review.any_file(&app.git, &path)?;
+        let blobs = app.git.blobs(diff::blob_ids(f))?;
+        let content = diff::side(&blobs, f.new_blob.as_deref(), &f.new_mode);
+        Ok(diff::build(f, &content, &content))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Unchanged files in the folders that hold changes, for showing them in the file list.
+#[tauri::command]
+async fn get_unchanged(state: State<'_, AppState>) -> Result<Vec<ChangedFile>, String> {
+    let app = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || app.review().unchanged(&app.git).map(<[_]>::to_vec))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))
@@ -233,7 +274,7 @@ async fn open_in_editor(state: State<'_, AppState>, path: String, line: u32) -> 
     let app = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<String> {
         let review = app.review();
-        review.file(&path)?;
+        review.any_file(&app.git, &path)?;
         let sha = &review.session.feature_sha;
         let checked_out = app.git.head().as_deref() == Some(sha.as_str());
         // The working tree is the reviewed content in uncommitted mode.
@@ -367,7 +408,7 @@ fn prepare(cli: &Cli) -> anyhow::Result<App> {
         base_ref: session.base.clone(),
         feature_ref: session.feature.clone(),
         uncommitted: cli.uncommitted,
-        review: RwLock::new(Arc::new(Review { session, diffs })),
+        review: RwLock::new(Arc::new(Review::new(session, diffs))),
         refreshing: Mutex::new(()),
     })
 }
@@ -391,6 +432,40 @@ fn resolve(git: &Git, base_ref: &str, feature_ref: &str, uncommitted: bool) -> a
     };
     let merge_base = git.merge_base(&base_sha, &tip)?;
     Ok(Target { base_sha, feature_sha, merge_base })
+}
+
+/// Files of the reviewed tree that the diff leaves alone, in the folders that
+/// hold a change (a changed file directly, or in a subfolder): the neighbourhood
+/// of the changes, never the whole tree. Status `=`, both sides the same blob.
+fn unchanged_near(changed: &[ChangedFile], tree: Vec<(String, String, String)>) -> Vec<ChangedFile> {
+    fn parent(p: &str) -> &str {
+        p.rfind('/').map_or("", |i| &p[..i])
+    }
+    let mut dirs: HashSet<&str> = HashSet::new();
+    for f in changed {
+        let mut d = parent(&f.path);
+        while dirs.insert(d) && !d.is_empty() {
+            d = parent(d);
+        }
+    }
+    let changed: HashSet<&str> = changed.iter().map(|f| f.path.as_str()).collect();
+    tree.into_iter()
+        .filter(|(path, _, _)| dirs.contains(parent(path)) && !changed.contains(path.as_str()))
+        .map(|(path, mode, blob)| ChangedFile {
+            path,
+            old_path: None,
+            status: "=".into(),
+            old_blob: Some(blob.clone()),
+            new_blob: Some(blob),
+            old_mode: mode.clone(),
+            new_mode: mode,
+            additions: None,
+            deletions: None,
+            comment_additions: None,
+            comment_deletions: None,
+            binary: false,
+        })
+        .collect()
 }
 
 /// Changed files and their diffs for `from`..`to` (commits or trees).
@@ -487,7 +562,14 @@ fn main() {
     let review = app.review();
     if cli.json {
         let diffs: Vec<_> = review.session.files.iter().filter_map(|f| review.diffs.get(&f.path)).collect();
-        let out = serde_json::json!({ "session": review.session, "diffs": diffs });
+        let unchanged = match review.unchanged(&app.git) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("purr: {e:#}");
+                std::process::exit(1);
+            }
+        };
+        let out = serde_json::json!({ "session": review.session, "diffs": diffs, "unchanged": unchanged });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return;
     }
@@ -511,7 +593,7 @@ fn main() {
     let title = format!("purr · {} ← {} · {}", s.feature, s.base, s.repo_name);
     tauri::Builder::default()
         .manage::<AppState>(Arc::new(app))
-        .invoke_handler(tauri::generate_handler![get_session, get_file_diff, open_in_editor, explain, refresh])
+        .invoke_handler(tauri::generate_handler![get_session, get_file_diff, get_unchanged, open_in_editor, explain, refresh])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             dock::set_icon();
@@ -552,7 +634,7 @@ mod tests {
             base_ref: base.into(),
             feature_ref: feature.into(),
             uncommitted,
-            review: RwLock::new(Arc::new(Review { session, diffs })),
+            review: RwLock::new(Arc::new(Review::new(session, diffs))),
             refreshing: Mutex::new(()),
         }
     }
@@ -617,6 +699,29 @@ mod tests {
         assert_eq!(s.feature, "feature");
         assert!(app.review().diff("b.txt").is_ok());
         assert!(app.refresh().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn unchanged_files_next_to_changes() {
+        let repo = init_repo("unchanged");
+        for f in ["root.txt", "src/a.rs", "src/b.rs", "src/deep/c.rs", "src/deep/d.rs", "src/far/e.rs", "docs/x.md"] {
+            std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+            std::fs::write(repo.join(f), format!("{f}\n")).unwrap();
+        }
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-qm", "base"]);
+        sh(&repo, &["checkout", "-qb", "feature"]);
+        std::fs::write(repo.join("src/deep/c.rs"), "changed\n").unwrap();
+        sh(&repo, &["commit", "-qam", "feat"]);
+
+        let app = test_app(&repo, "main", "feature", false);
+        let review = app.review();
+        let paths: Vec<_> = review.unchanged(&app.git).unwrap().iter().map(|f| f.path.as_str()).collect();
+        // Folders on the way to the change; not src/far or docs, which hold none.
+        assert_eq!(paths, ["root.txt", "src/a.rs", "src/b.rs", "src/deep/d.rs"]);
+        assert!(review.any_file(&app.git, "src/far/e.rs").is_err());
+        assert_eq!(review.any_file(&app.git, "src/a.rs").unwrap().status, "=");
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

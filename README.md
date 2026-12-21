@@ -77,6 +77,8 @@ The diff runs from the merge-base of the two branches to the feature branch, lik
 | `+` / `-` | more / less context |
 | `/` | edit the suffix filter |
 | `x` | show hidden files |
+| `u` | show / hide unchanged files in the open file's folder (not its subfolders) |
+| `m`, right-click a folder | folder menu: unchanged files in folder (or in folder and changed subfolders), mark viewed, collapse, copy path |
 | `o`, Ctrl/⌘+click | open in editor |
 | `⌘F` / `Ctrl+F` | find in file (`Enter` / `⇧Enter` or `⌘G` / `⇧⌘G` next / previous, `Esc` closes) |
 | `r` | refresh now (also automatic when the window regains focus) |

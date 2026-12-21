@@ -3,11 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import FileView from "./FileView";
 import ExplainPanel, { forgetExplains, requestExplain } from "./ExplainPanel";
 import Paw from "./Paw";
+import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import { explainable, sectionAt, type Range } from "./sections";
 import { initTheme } from "./highlight";
-import { buildTree, treeOrder, type TreeRow } from "./tree";
+import { buildTree, dirOf, parentDir, treeOrder, type TreeRow } from "./tree";
 import { clearPaint, findMatches, matcher, paint, type Match } from "./search";
-import type { ChangedFile, FileDiff, Session } from "./types";
+import { UNCHANGED, type ChangedFile, type FileDiff, type Session } from "./types";
 
 export default function App() {
   const [session, setSession] = createSignal<Session | null>(null);
@@ -35,6 +36,9 @@ export default function App() {
 
 const short = (sha: string) => sha.slice(0, 8);
 
+/** How far a folder shows unchanged files: none, its own, or also its changed subfolders'. */
+type Reach = "off" | "here" | "deep";
+
 /** Footer key hints: keys, short label, full description (tooltip). */
 const HINTS: [string[], string, string][] = [
   [["j", "k"], "files", "Next / previous file"],
@@ -47,6 +51,8 @@ const HINTS: [string[], string, string][] = [
   [["+", "−"], "context", "More / less context around changes"],
   [["/"], "filter", "Edit the suffix filter"],
   [["x"], "hidden", "Show hidden files"],
+  [["u"], "unchanged", "Show / hide unchanged files in the open file's folder (folder menu for more)"],
+  [["m"], "menu", "Folder menu for the selected file's folder (or right-click a folder)"],
   [["r"], "refresh", "Check for new commits now"],
   [["⌘F"], "find", "Find in file (Enter / ⇧Enter: next / previous)"],
   [["o"], "open", "Open in your editor (or Ctrl/⌘+click a line)"],
@@ -152,13 +158,17 @@ function Review(props: { s: Session }) {
   // reviewed against its parent, then merged into it and compared with main).
   const fileVersion = (f: ChangedFile) => `${f.old_blob ?? "added"}..${f.new_blob ?? "deleted"}`;
   const isViewed = (f: ChangedFile) => viewed()[f.path] === fileVersion(f);
-  const toggleViewed = (f: ChangedFile) => {
+  const setViewedAll = (fs: ChangedFile[], on: boolean) => {
     const next = { ...viewed() };
-    if (isViewed(f)) delete next[f.path];
-    else next[f.path] = fileVersion(f);
+    for (const f of fs) {
+      if (f.status === UNCHANGED) continue;
+      if (on) next[f.path] = fileVersion(f);
+      else delete next[f.path];
+    }
     setViewed(next);
     localStorage.setItem(viewedKey, JSON.stringify(next));
   };
+  const toggleViewed = (f: ChangedFile) => setViewedAll([f], !isViewed(f));
   const viewedCount = createMemo(() => files().filter(isViewed).length);
 
   // Line totals follow the file filter; hidden files are summed separately.
@@ -166,6 +176,72 @@ function Review(props: { s: Session }) {
     fs.reduce((t, f) => ({ a: t.a + added(f), r: t.r + removed(f), n: t.n + 1 }), { a: 0, r: 0, n: 0 });
   const totals = createMemo(() => sum(files()));
   const hiddenTotals = createMemo(() => (showExcluded() ? null : sum(allFiles().filter(isHidden))));
+
+  // --- unchanged files next to the changes -------------------------------------------
+  // Listed on request, per folder (folder menu) or everywhere (`u`), and only in folders
+  // that hold a visible change, so the tree shows the neighbourhood of the changes, never
+  // the whole repository. `reach` maps a folder ("" = top level, else "src/app/") to a
+  // setting that also covers its subfolders until one of them has its own:
+  //   off  = changed files only; here = also unchanged files directly in this folder;
+  //   deep = also unchanged files here and in every subfolder with changes.
+  const [reach, setReachMap] = createSignal<Record<string, Reach>>({});
+  const inherited = (dir: string): Reach => {
+    for (let d = dir; d; ) {
+      d = parentDir(d);
+      const m = reach()[d];
+      if (m) return m === "deep" ? "deep" : "off";
+    }
+    return "off";
+  };
+  const reachOf = (dir: string): Reach => reach()[dir] ?? inherited(dir);
+  /** Set a folder's reach; its subfolders follow it again (their own settings are dropped). */
+  const setReach = (dir: string, m: Reach) => {
+    const next: Record<string, Reach> = {};
+    for (const [d, v] of Object.entries(reach())) if (!(d.startsWith(dir) && d !== dir)) next[d] = v;
+    if (m === inherited(dir)) delete next[dir];
+    else next[dir] = m;
+    setReachMap(next);
+  };
+  const [unchanged, setUnchanged] = createSignal<ChangedFile[] | null>(null);
+  let unchangedLoad: Promise<void> | null = null;
+  const loadUnchanged = () =>
+    (unchangedLoad ??= invoke<ChangedFile[]>("get_unchanged").then((u) => void setUnchanged(u), (e) => {
+      unchangedLoad = null;
+      say(String(e), true);
+    }));
+  createEffect(() => Object.keys(reach()).length > 0 && !unchanged() && void loadUnchanged());
+  // Folders holding a visible change (directly or below): "" plus every ancestor folder.
+  const changedDirs = createMemo(() => {
+    const dirs = new Set<string>();
+    for (const f of files()) for (let d = dirOf(f.path); !dirs.has(d); d = parentDir(d)) if ((dirs.add(d), !d)) break;
+    return dirs;
+  });
+  // Unchanged files that could be shown: in changed folders and not filtered out.
+  const nearby = createMemo(() =>
+    (unchanged() ?? []).filter((u) => changedDirs().has(dirOf(u.path)) && (showExcluded() || !isExcluded(u))),
+  );
+  const shownUnchanged = createMemo(() => {
+    const r = reach();
+    return Object.keys(r).length ? nearby().filter((u) => reachOf(dirOf(u.path)) !== "off") : [];
+  });
+  // `u`: unchanged files directly in the open file's folder; subfolders keep their own settings.
+  const toggleUnchangedHere = () => {
+    const sel = selected();
+    if (!sel) return;
+    const dir = dirOf(sel);
+    const showing = reachOf(dir) !== "off";
+    const next = { ...reach() };
+    const m: Reach = showing ? "off" : "here";
+    if (m === inherited(dir)) delete next[dir];
+    else next[dir] = m;
+    setReachMap(next);
+    if (!showing && unchanged() && !nearby().some((f) => dirOf(f.path) === dir))
+      say(`No unchanged files in ${dir ? dir.slice(0, -1) : "the top level"}`);
+  };
+  // Changed files and the unchanged ones shown, in tree order.
+  const listed = createMemo(() =>
+    shownUnchanged().length ? [...files(), ...shownUnchanged()].sort((a, b) => treeOrder(a.path, b.path)) : files(),
+  );
 
   // --- folder tree ----------------------------------------------------------------
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
@@ -182,7 +258,10 @@ function Review(props: { s: Session }) {
   const rowCache = new Map<string, TreeRow<ChangedFile>>();
   const rows = createMemo(() => {
     const c = collapsed();
-    return buildTree(files(), (f) => f.path)
+    // A root row (the repo name) always heads the list, so the top level has a row of its own.
+    const root: TreeRow<ChangedFile> = { kind: "dir", path: "", name: s.repo_name, depth: 0, files: [] };
+    const tree = buildTree(listed(), (f) => f.path).map((r) => ({ ...r, depth: r.depth + 1 }));
+    return [root, ...tree]
       .filter((r) => ![...c].some((d) => r.path !== d && r.path.startsWith(d)))
       .map((r) => {
         const k = `${r.kind}:${r.path}:${r.depth}:${r.name}`;
@@ -195,15 +274,111 @@ function Review(props: { s: Session }) {
   });
   const filesUnder = (dir: string) => files().filter((f) => f.path.startsWith(dir));
 
+  // --- folder menu (right-click a folder, the list's empty space, or `m`) ------------
+  const [menu, setMenu] = createSignal<{ dir: string; x: number; y: number } | null>(null);
+  let filesEl: HTMLUListElement | undefined;
+  const openMenu = (dir: string, x: number, y: number) => {
+    void loadUnchanged(); // for the counts
+    setMenu({ dir, x, y });
+  };
+  const onFolderMenu = (e: MouseEvent, dir: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openMenu(dir, e.clientX, e.clientY);
+  };
+  /** Open the menu of the selected file's folder, under its row. */
+  const openMenuForSelected = () => {
+    const sel = selected();
+    if (!sel) return;
+    const dir = dirOf(sel);
+    if (!filesOpen()) setFilesOpen(true);
+    const row = () => document.querySelector<HTMLElement>(`[data-dir="${CSS.escape(dir)}"]`);
+    requestAnimationFrame(() => {
+      row()?.scrollIntoView({ block: "nearest" });
+      // After the scroll has happened, or it would close the menu again.
+      requestAnimationFrame(() => {
+        const r = row(), box = (r ?? filesEl)?.getBoundingClientRect();
+        if (box) openMenu(dir, box.left + 30, r ? box.bottom : box.top + 4);
+      });
+    });
+  };
+  const copyPath = (path: string) =>
+    navigator.clipboard.writeText(path).then(() => say(`Copied ${path}`), (e) => say(String(e), true));
+  const menuEntries = (dir: string): MenuEntry[] => {
+    const top = dir === "";
+    const under = filesUnder(dir);
+    const loaded = unchanged() != null;
+    const here = nearby().filter((f) => dirOf(f.path) === dir).length;
+    const deep = nearby().filter((f) => f.path.startsWith(dir)).length;
+    const m = reachOf(dir);
+    const hasChangedSub = [...changedDirs()].some((d) => d !== dir && d.startsWith(dir));
+    const allViewed = under.length > 0 && under.every(isViewed);
+    const viewedN = under.filter(isViewed).length;
+    const n = (k: number) => (loaded ? String(k) : "…");
+    const plural = (k: number, w: string) => `${k} ${w}${k === 1 ? "" : "s"}`;
+    return [
+      {
+        kind: "head",
+        title: top ? s.repo_name : dir.slice(0, -1),
+        sub: `${plural(under.length, "changed file")} · ${viewedN} viewed`,
+      },
+      { kind: "label", label: "Unchanged files" },
+      { kind: "item", label: "None", checked: m === "off", run: () => setReach(dir, "off") },
+      {
+        kind: "item",
+        label: "In folder",
+        hint: n(here),
+        checked: m === "here",
+        disabled: loaded && here === 0 && m !== "here",
+        title: "Unchanged files directly in this folder (u toggles this for the open file's folder)",
+        run: () => setReach(dir, "here"),
+      },
+      // Only offered when a subfolder holds a visible change (kept while checked, e.g. inherited).
+      ...(hasChangedSub || m === "deep"
+        ? ([
+            {
+              kind: "item",
+              label: "In folder and changed subfolders",
+              hint: n(deep),
+              checked: m === "deep",
+              disabled: loaded && deep === 0 && m !== "deep",
+              title: "Recursive, but only into folders that hold a change",
+              run: () => setReach(dir, "deep"),
+            },
+          ] as MenuEntry[])
+        : []),
+      { kind: "sep" },
+      {
+        kind: "item",
+        label: allViewed ? "Mark as not viewed" : "Mark all as viewed",
+        hint: String(under.length),
+        disabled: !under.length,
+        run: () => setViewedAll(under, !allViewed),
+      },
+      top
+        ? {
+            kind: "item",
+            label: collapsed().size ? "Expand all folders" : "Collapse all folders",
+            run: () =>
+              setCollapsed(collapsed().size ? new Set<string>() : new Set(rows().filter((r) => r.kind === "dir" && r.depth === 1).map((r) => r.path))),
+          }
+        : { kind: "item", label: collapsed().has(dir) ? "Expand folder" : "Collapse folder", run: () => toggleDir(dir) },
+      ...(top ? [] : ([{ kind: "sep" }, { kind: "item", label: "Copy path", run: () => copyPath(dir.slice(0, -1)) }] as MenuEntry[])),
+    ];
+  };
+
   // --- selection and diff loading ---------------------------------------------
   // The selected file lives in the URL hash so a reload keeps your place.
   const [selected, setSelected] = createSignal<string | null>(decodeURIComponent(location.hash.slice(1)) || null);
   createEffect(() => {
-    const fs = files();
-    if (!fs.some((f) => f.path === selected())) setSelected(fs[0]?.path ?? null);
+    if (!listed().some((f) => f.path === selected())) setSelected(files()[0]?.path ?? null);
   });
   createEffect(() => history.replaceState(null, "", selected() ? `#${encodeURIComponent(selected()!)}` : "#"));
-  const current = createMemo(() => allFiles().find((f) => f.path === selected()) ?? null);
+  const current = createMemo(() => {
+    const p = selected();
+    return allFiles().find((f) => f.path === p) ?? shownUnchanged().find((f) => f.path === p) ?? null;
+  });
+  const isUnchanged = () => current()?.status === UNCHANGED;
 
   const cache = new Map<string, Promise<FileDiff>>();
   const load = (path: string) => {
@@ -433,8 +608,13 @@ function Review(props: { s: Session }) {
       for (const p of changed) cache.delete(p);
       forgetExplains([...changed]);
 
+      // Unchanged files are listed per review, and their content can move with the merge-base.
+      for (const u of unchanged() ?? []) cache.delete(u.path);
+      unchangedLoad = null;
+      if (unchanged()) void loadUnchanged();
+
       const path = selected();
-      const reload = !!path && changed.has(path) && after.has(path);
+      const reload = !!path && ((changed.has(path) && after.has(path)) || current()?.status === UNCHANGED);
       const anchor = reload ? scrollAnchor() : null;
       setMergeBase(next.merge_base);
       setAllFiles(next.files);
@@ -468,8 +648,13 @@ function Review(props: { s: Session }) {
   });
 
   const move = (delta: number) => {
-    const fs = files();
-    const i = fs.findIndex((f) => f.path === selected());
+    const fs = files(), sel = selected();
+    let i = fs.findIndex((f) => f.path === sel);
+    // From an unchanged file, go to the changed file after / before it in the list.
+    if (i < 0 && sel) {
+      const after = fs.findIndex((f) => treeOrder(f.path, sel) > 0);
+      i = (after < 0 ? fs.length : after) - (delta > 0 ? 1 : 0);
+    }
     const n = fs[Math.max(0, Math.min(fs.length - 1, i + delta))];
     if (n) {
       expandTo(n.path);
@@ -527,12 +712,14 @@ function Review(props: { s: Session }) {
       case "[": setFilesOpen((v) => !v); break;
       case "c": setHideComments((v) => !v); break;
       case "x": setShowExcluded((v) => !v); break;
+      case "u": toggleUnchangedHere(); break;
+      case "m": case "ContextMenu": openMenuForSelected(); break;
       case "=": case "+": setCtx((c) => c + 1); break;
       case "-": setCtx((c) => Math.max(0, c - 1)); break;
       case "o": openLine(firstChange()); break;
       case "r": void refresh(true); break;
       case "v":
-        if (f) { const was = isViewed(f); toggleViewed(f); if (!was) move(1); }
+        if (f && f.status !== UNCHANGED) { const was = isViewed(f); toggleViewed(f); if (!was) move(1); }
         break;
       case "/": e.preventDefault(); filterEl.focus(); filterEl.select(); break;
       default: return;
@@ -659,7 +846,11 @@ function Review(props: { s: Session }) {
               </label>
             </Show>
           </div>
-          <ul class="files">
+          <ul
+            class="files"
+            ref={filesEl}
+            onContextMenu={(e) => !(e.target as HTMLElement).closest("li") && onFolderMenu(e, "")}
+          >
             <For each={rows()}>
               {(r) => {
                 const indent = { "padding-left": `${10 + r.depth * 14}px` };
@@ -668,10 +859,12 @@ function Review(props: { s: Session }) {
                   return (
                     <li
                       class="dir"
-                      classList={{ viewed: under().every(isViewed) }}
+                      data-dir={r.path}
+                      classList={{ root: r.path === "", viewed: under().every(isViewed), "menu-target": menu()?.dir === r.path }}
                       style={indent}
                       onClick={() => toggleDir(r.path)}
-                      title={r.path}
+                      onContextMenu={(e) => onFolderMenu(e, r.path)}
+                      title={`${r.path || r.name} · right-click for options`}
                     >
                       <span class="chev">{collapsed().has(r.path) ? "▸" : "▾"}</span>
                       <span class="name">{r.name}</span>
@@ -682,6 +875,21 @@ function Review(props: { s: Session }) {
                   );
                 }
                 const f = r.file;
+                if (f.status === UNCHANGED)
+                  return (
+                    <li
+                      data-path={f.path}
+                      class="same"
+                      classList={{ sel: f.path === selected(), excluded: isHidden(f) }}
+                      style={indent}
+                      onClick={() => setSelected(f.path)}
+                      title={`${f.path} (unchanged)`}
+                    >
+                      <span class="no-check" />
+                      <span class="st same">·</span>
+                      <span class="name">{r.name}</span>
+                    </li>
+                  );
                 return (
                   <li
                     data-path={f.path}
@@ -711,18 +919,23 @@ function Review(props: { s: Session }) {
         </aside>
         </Show>
 
-        <main classList={{ wrap: wrap() }}>
+        <main classList={{ wrap: wrap(), same: isUnchanged() }}>
           <Show when={current()}>
             {(f) => (
               <div class="filehead">
-                <span class={`st ${f().status}`}>{f().status}</span>
+                <span class={`st ${f().status === UNCHANGED ? "same" : f().status}`}>{f().status === UNCHANGED ? "·" : f().status}</span>
                 <span class="path mono">
                   <Show when={f().old_path}>
                     <span class="dim">{f().old_path} → </span>
                   </Show>
                   {f().path}
                 </span>
-                <Show when={counts()}>
+                <Show when={f().status === UNCHANGED}>
+                  <span class="pill" title="Not part of the diff: shown because unchanged files are on for this folder">
+                    unchanged
+                  </span>
+                </Show>
+                <Show when={f().status !== UNCHANGED && counts()}>
                   {(c) => (
                     <span class="stat mono">
                       <span class="a">+{c().a}</span> <span class="r">−{c().r}</span>
@@ -731,9 +944,11 @@ function Review(props: { s: Session }) {
                 </Show>
                 <span class="spacer" />
                 <button onClick={() => openLine(firstChange())} title="o">Open in editor</button>
-                <label class="viewed-toggle">
-                  <input type="checkbox" checked={isViewed(f())} onChange={() => toggleViewed(f())} /> Viewed
-                </label>
+                <Show when={f().status !== UNCHANGED}>
+                  <label class="viewed-toggle">
+                    <input type="checkbox" checked={isViewed(f())} onChange={() => toggleViewed(f())} /> Viewed
+                  </label>
+                </Show>
               </div>
             )}
           </Show>
@@ -779,9 +994,11 @@ function Review(props: { s: Session }) {
                 <div class="notice">Binary file not shown.</div>
               ) : d.too_large ? (
                 <div class="notice">File is too large to display.</div>
-              ) : !d.lines.some((l) => l.kind !== "ctx") ? (
+              ) : d.status === UNCHANGED && !d.lines.length ? (
+                <div class="notice">Empty file.</div>
+              ) : d.status !== UNCHANGED && !d.lines.some((l) => l.kind !== "ctx") ? (
                 <div class="notice">No content changes{d.old_path ? " (renamed)" : ""}.</div>
-              ) : hideComments() && !d.lines.some((l) => l.kind !== "ctx" && !l.comment) ? (
+              ) : d.status !== UNCHANGED && hideComments() && !d.lines.some((l) => l.kind !== "ctx" && !l.comment) ? (
                 <div class="notice">Only comments changed in this file. Press c to show comments.</div>
               ) : (
                 <FileView
@@ -789,7 +1006,7 @@ function Review(props: { s: Session }) {
                   ctx={ctx()}
                   hideRemoved={hideRemoved()}
                   hideComments={hideComments()}
-                  fullFile={fullFile()}
+                  fullFile={fullFile() || d.status === UNCHANGED}
                   highlight={hoverRange()}
                   onOpen={openLine}
                   canExplain={canExplain}
@@ -821,6 +1038,10 @@ function Review(props: { s: Session }) {
           />
         </Show>
       </div>
+
+      <Show when={menu()}>
+        {(m) => <ContextMenu x={m().x} y={m().y} entries={menuEntries(m().dir)} onClose={() => setMenu(null)} />}
+      </Show>
 
       <footer>
         <Show

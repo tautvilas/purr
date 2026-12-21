@@ -18,7 +18,7 @@ pub struct ChangedFile {
     pub path: String,
     /// Source path for renames and copies.
     pub old_path: Option<String>,
-    /// A, M, D, R, C or T.
+    /// A, M, D, R, C or T; `=` for an unchanged file listed next to the changes.
     pub status: String,
     pub old_blob: Option<String>,
     pub new_blob: Option<String>,
@@ -197,6 +197,25 @@ impl Git {
         Ok(files)
     }
 
+    /// Every file (blob) of a commit or tree, recursively: `(path, mode, blob id)`.
+    /// Submodules have no blob and are left out.
+    pub fn tree_files(&self, tree: &str) -> Result<Vec<(String, String, String)>> {
+        let raw = self.run(&["ls-tree", "-r", "-z", "--full-tree", tree])?;
+        let mut out = Vec::new();
+        for entry in tokens(&raw).filter(|t| !t.is_empty()) {
+            // "<mode> SP <type> SP <object> TAB <path>"
+            let (meta, path) = entry.split_once('\t').with_context(|| format!("unexpected `git ls-tree` output: {entry}"))?;
+            let parts: Vec<&str> = meta.split(' ').collect();
+            if parts.len() != 3 {
+                bail!("unexpected `git ls-tree` output: {entry}");
+            }
+            if parts[1] == "blob" {
+                out.push((path.to_string(), parts[0].to_string(), parts[2].to_string()));
+            }
+        }
+        Ok(out)
+    }
+
     /// A worktree checked out (detached) at `sha`, reused across runs, so the
     /// editor sees exactly the reviewed content even when the feature branch
     /// isn't checked out.
@@ -259,6 +278,8 @@ mod tests {
         let blobs = git.blobs(files.iter().flat_map(|f| [f.old_blob.as_deref(), f.new_blob.as_deref()]).flatten()).unwrap();
         assert_eq!(blobs[files[0].new_blob.as_deref().unwrap()], b"two\n");
         assert_eq!(files[1].old_path.as_deref(), Some("b.txt"));
+        let tree: Vec<_> = git.tree_files(&feature).unwrap().into_iter().map(|(p, m, _)| (p, m)).collect();
+        assert_eq!(tree, [("a.txt".to_string(), "100644".to_string()), ("c.txt".into(), "100644".into())]);
 
         let wt = git.ensure_worktree(&feature).unwrap();
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");

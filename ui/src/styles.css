@@ -15,6 +15,9 @@
   --head-h: 41px; /* file header and explain header share it so their bottom borders line up */
   --find: rgba(255, 210, 60, 0.3);
   --find-cur: rgba(255, 160, 0, 0.7);
+  --menu-bg: #1b222c;
+  --menu-active: rgba(68, 147, 248, 0.2);
+  --menu-shadow: 0 12px 32px rgba(1, 4, 9, 0.6), 0 2px 6px rgba(1, 4, 9, 0.4);
   --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
   color-scheme: dark;
   font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
@@ -34,6 +37,9 @@
   --accent: #0969da;
   --find: rgba(255, 212, 0, 0.35);
   --find-cur: rgba(255, 140, 0, 0.55);
+  --menu-bg: #ffffff;
+  --menu-active: rgba(9, 105, 218, 0.1);
+  --menu-shadow: 0 12px 32px rgba(31, 35, 40, 0.15), 0 2px 6px rgba(31, 35, 40, 0.08);
   color-scheme: light;
 }
 
@@ -96,6 +102,12 @@ aside { display: flex; flex-direction: column; min-height: 0; border-right: 1px 
 .files li.excluded .name { font-style: italic; opacity: 0.6; }
 .files li.dir { color: var(--dim); }
 .files li.dir .name { font-weight: 500; }
+.files li.dir.root .name { font-weight: 600; color: var(--fg); }
+/* Unchanged files listed next to the changes: quiet, no checkbox, no counts. */
+.files li.same .name, .st.same { color: var(--dim); }
+.files li.same.sel .name { color: var(--fg); }
+.no-check { width: 13px; flex-shrink: 0; }
+.files li.menu-target { box-shadow: inset 0 0 0 1px var(--accent); border-radius: 4px; }
 .chev { width: 13px; text-align: center; font-size: 12px; line-height: 1; flex-shrink: 0; }
 .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .st { font: 600 11px var(--mono); width: 12px; text-align: center; color: var(--mod); }
@@ -118,6 +130,7 @@ main { position: relative; }
 .filehead > :not(.path) { flex-shrink: 0; }
 .viewed-toggle { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .notice { padding: 24px; color: var(--dim); }
+.pill { font-size: 11px; color: var(--dim); border: 1px solid var(--border); border-radius: 10px; padding: 0 7px; }
 .notice.err { color: var(--del); }
 
 /* Diff: changed lines carry no colour overlay (gutter marker only); unchanged
@@ -125,6 +138,7 @@ main { position: relative; }
 .diff { font: 12.5px/20px var(--mono); color: var(--code-fg); min-width: max-content; padding-bottom: 24px; }
 .ln { display: flex; white-space: pre; }
 .ln.ctx { background: color-mix(in srgb, var(--code-fg) 6%, transparent); }
+main.same .ln.ctx { background: none; } /* an unchanged file is all context: nothing to set apart */
 /* Control column, left of the line numbers: empty on lines, the expand arrows on gap bars. */
 .cc { width: 34px; flex-shrink: 0; user-select: none; display: flex; flex-wrap: wrap; justify-content: flex-end; align-content: flex-start; padding-right: 4px; }
 .cc button { background: none; border: none; padding: 0; color: var(--accent); font: 11px/20px var(--mono); }
@@ -199,3 +213,18 @@ button.icon:hover { color: var(--fg); }
 .elapsed { font: 11px var(--mono); }
 .spinner { width: 10px; height: 10px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Context menu (folder options) */
+.menu { position: fixed; z-index: 50; min-width: 260px; max-width: 380px; padding: 4px; background: var(--menu-bg); border: 1px solid var(--border); border-radius: 9px; box-shadow: var(--menu-shadow); font-size: 12.5px; user-select: none; cursor: default; animation: menu-in 90ms ease-out; transform-origin: top left; }
+@keyframes menu-in { from { opacity: 0; transform: scale(0.97); } }
+.menu-head { display: flex; flex-direction: column; gap: 1px; padding: 5px 10px 7px 28px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
+.menu-title { color: var(--fg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-head .dim { font-size: 11.5px; }
+.menu-label { padding: 5px 10px 3px 28px; font-size: 11px; font-weight: 600; color: var(--dim); letter-spacing: 0.02em; }
+.menu-item { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 6px; height: 26px; padding: 0 10px 0 8px; border-radius: 5px; color: var(--fg); }
+.menu-item.active { background: var(--menu-active); }
+.menu-item.disabled { opacity: 0.4; }
+.menu-check { color: var(--accent); font-size: 12px; text-align: center; }
+.menu-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.menu-hint { color: var(--dim); font-size: 11px; padding-left: 16px; }
+.menu-sep { height: 1px; margin: 4px 6px; background: var(--border); }

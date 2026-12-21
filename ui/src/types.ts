@@ -1,7 +1,10 @@
+/** Status of an unchanged file listed next to the changes (see `get_unchanged`). */
+export const UNCHANGED = "=";
+
 export type ChangedFile = {
   path: string;
   old_path: string | null;
-  status: string; // A M D R C T
+  status: string; // A M D R C T, or UNCHANGED
   old_blob: string | null;
   new_blob: string | null;
   old_mode: string;
